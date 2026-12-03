@@ -376,7 +376,7 @@ export function registerMartOn(app: RouteApp, genAI: GoogleGenAI) {
   const tooMany = (ip: string) => (failures.get(ip) ?? []).filter(t => t > Date.now() - LOGIN_WINDOW_MS).length >= 20;
   const fail = (ip: string) => failures.set(ip, [...(failures.get(ip) ?? []).filter(t => t > Date.now() - LOGIN_WINDOW_MS), Date.now()]);
 
-  app.get(`${api}/config`, (_req, res) => res.json({ storeCodeRequired: Boolean(storeCode()), managerPinSet: managerPinSet(), lockdown: lockdown(), profileClosed: profileClosed() }));
+  app.get(`${api}/config`, (_req, res) => res.json({ storeCodeRequired: Boolean(storeCode()), managerPinSet: managerPinSet(), lockdown: lockdown(), profileClosed: profileClosed(), broadcastClosed: platform().env('MARTON_BROADCAST_PUBLIC') === '0', aiEnabled }));
 
   // 관리자 비밀번호가 아직 없을 때 한 번만: 처음 로그인하는 점장·부점장이 앱에서 만든다
   app.post(`${api}/manager-pin/setup`, async (req, res) => {
@@ -457,7 +457,7 @@ export function registerMartOn(app: RouteApp, genAI: GoogleGenAI) {
   registerCare(app);
   registerGuard(app);
   registerKpi(app, genAI, aiEnabled);
-  registerBroadcast(app, genAI, aiEnabled);
+  const broadcastGate = registerBroadcast(app, genAI, aiEnabled);
   registerProfile(app, genAI, aiEnabled);
 
   app.post(`${api}/logout`, auth, (req, res) => {
@@ -753,7 +753,7 @@ JSON으로만: {"toDept":부서|null,"category":유형|null,"location":"매장 �
   });
 
   // 사진 AI: 행사 전단 / 가격표 / 바코드
-  app.post(`${api}/ai/vision`, auth, async (req, res) => {
+  const vision = async (req: Request, res: Response) => {
     const mode = req.body.mode as VisionResult['mode'];
     const clientBarcode = text(req.body.barcode, 20);
 
@@ -828,5 +828,11 @@ JSON으로만: {"toDept":부서|null,"category":유형|null,"location":"매장 �
       console.error('MartON vision error:', error);
       res.status(500).json({ error: '사진 분석에 실패했습니다. 다시 촬영해 주세요.' });
     }
+  };
+  app.post(`${api}/ai/vision`, auth, vision);
+  // 공개 행사방송 주소(/broadcast/)의 전단 읽기: 전단(flyer)만 허용
+  app.post(`${api}/public/broadcast/vision`, broadcastGate(1), (req: Request, res: Response) => {
+    req.body.mode = 'flyer';
+    return vision(req, res);
   });
 }

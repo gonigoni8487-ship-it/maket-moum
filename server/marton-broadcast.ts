@@ -7,6 +7,8 @@ import {
 import { matchProduct, storeDayStart, storeTime, type FlyerItem } from '../src/marton/shared';
 import { platform } from './platform';
 import { auth, db, text, parseJson, type RouteApp } from './marton';
+import { Buffer } from 'node:buffer';
+import { publicGate } from './public-gate';
 import { normalizeStore } from '../src/marton/kpi';
 
 const AI_MODEL = 'gemini-3.5-flash';
@@ -137,13 +139,29 @@ export function musicPrompt(themeStyle: string, seconds: number) {
   return `${MUSIC_HOUSE_STYLE} Event mood: ${themeStyle}. ${v} ${MUSIC_RULES} Approximately ${seconds} seconds long.`;
 }
 
+/** 공개 주소용 사용량 제한(gate)을 돌려준다: 전단 읽기(/public/broadcast/vision)도 같은 제한을 쓴다 */
 export function registerBroadcast(app: RouteApp, genAI: GoogleGenAI, aiEnabled: boolean) {
+  // 로그인 없이 쓰는 공개 주소(/broadcast/)용: 휴대폰·와이파이·하루 전체 사용량 제한 (원고·음성·음악·전단 읽기 각 1, 문구 다시 쓰기 0.5)
+  // 방송 하나 ≈ 원고 1 + 음성 1 + 음악 1 = 3
+  const gate = publicGate({
+    closed: () => platform().env('MARTON_BROADCAST_PUBLIC') === '0',
+    closedMessage: '지금은 관리자가 공개 행사방송 주소를 닫아 두었습니다. 관리자에게 문의해 주세요.',
+    perDevice: () => Number(platform().env('MARTON_BROADCAST_PUBLIC_PER_DEVICE')) || 20,
+    perNetwork: () => Number(platform().env('MARTON_BROADCAST_PUBLIC_PER_NETWORK')) || 80,
+    perDay: () => Number(platform().env('MARTON_BROADCAST_PUBLIC_DAILY')) || 150,
+    what: '행사방송',
+  });
+  /** 같은 처리를 로그인용(/ai/broadcast/…)과 공개용(/public/broadcast/…) 두 주소에 붙인다 */
+  const post = (name: string, weight: number, handler: (req: any, res: any) => unknown) => {
+    app.post(`${api}/ai/broadcast/${name}`, auth, handler);
+    app.post(`${api}/public/broadcast/${name}`, gate(weight), handler);
+  };
   const api = '/api/marton';
   const noKey = { error: 'AI 키(GEMINI_API_KEY)가 설정되지 않아 매장 방송을 만들 수 없습니다.' };
   const musicUsed = { day: 0, count: 0 };
 
   // 1) 행사상품으로 쇼호스트 원고 쓰기
-  app.post(`${api}/ai/broadcast/script`, auth, async (req, res) => {
+  post('script', 1, async (req, res) => {
     if (!aiEnabled) return res.status(503).json(noKey);
     const items = cleanItems(req.body.items);
     if (!items.length) return res.status(400).json({ error: '방송할 행사상품을 한 개 이상 골라 주세요.' });
@@ -342,7 +360,7 @@ export function registerBroadcast(app: RouteApp, genAI: GoogleGenAI, aiEnabled: 
   }
 
   // 1-2) 원고 한 단락만 다시 쓰기 (직원 지시: "더 짧게", "가격 강조" 등). 앞뒤 단락과 이어지게, 사실은 그대로
-  app.post(`${api}/ai/broadcast/rewrite`, auth, async (req, res) => {
+  post('rewrite', 0.5, async (req, res) => {
     if (!aiEnabled) return res.status(503).json(noKey);
     const hosts = cleanHosts(req.body.hosts);
     const [segment] = cleanSegments([{ lines: req.body.lines }], hosts.length);
@@ -380,7 +398,7 @@ export function registerBroadcast(app: RouteApp, genAI: GoogleGenAI, aiEnabled: 
   });
 
   // 2) 단락 하나를 음성으로 (단락별로 나눠 보내 응답이 커지지 않게). 진행자 2명이면 다중 화자
-  app.post(`${api}/ai/broadcast/speech`, auth, async (req, res) => {
+  post('speech', 1, async (req, res) => {
     if (!aiEnabled) return res.status(503).json(noKey);
     const hosts = cleanHosts(req.body.hosts);
     const [segment] = cleanSegments([{ lines: req.body.lines }], hosts.length);
@@ -414,7 +432,7 @@ export function registerBroadcast(app: RouteApp, genAI: GoogleGenAI, aiEnabled: 
   });
 
   // 3) 행사 분위기 배경음악 (목소리를 덮지 않는 잔잔한 연주곡)
-  app.post(`${api}/ai/broadcast/music`, auth, async (req, res) => {
+  post('music', 1, async (req, res) => {
     if (!aiEnabled) return res.status(503).json(noKey);
     const style = text(req.body.music, 300);
     if (!style) return res.status(400).json({ error: '배경음악 설명이 비어 있습니다.' });
@@ -438,4 +456,28 @@ export function registerBroadcast(app: RouteApp, genAI: GoogleGenAI, aiEnabled: 
       res.status(502).json({ error: '배경음악을 만들지 못했습니다. 음성만으로 방송을 만들 수 있습니다.' });
     }
   });
+
+  // 카카오톡 등 앱 안 브라우저용 다운로드: 화면에서 만든 MP3(blob 주소)는 저장하지 못하므로
+  // 서버에 잠깐(10분) 맡기고 진짜 파일 주소로 내려준다. 메모리에만, 최대 20개 (사용량은 세지 않음)
+  const held = new Map<string, { bytes: Uint8Array; name: string; until: number }>();
+  const HOLD_MS = 10 * 60_000;
+  app.post(`${api}/public/broadcast/hold`, gate(0), (req: any, res: any) => {
+    const m = typeof req.body.audio === 'string' ? /^data:audio\/mpeg;base64,([A-Za-z0-9+/=]+)$/.exec(req.body.audio) : null;
+    if (!m || m[1].length > 7_500_000) return res.status(400).json({ error: '방송 파일이 너무 크거나 올바르지 않습니다.' });
+    const now = Date.now();
+    for (const [k, v] of held) if (v.until < now) held.delete(k);
+    while (held.size >= 20) held.delete(held.keys().next().value!);
+    const name = String(req.body.name || '매장 방송.mp3').replace(/[\\/:*?"<>|\r\n]+/g, '').slice(0, 80) || '매장 방송.mp3';
+    const id = crypto.randomUUID().replace(/-/g, '');
+    held.set(id, { bytes: Buffer.from(m[1], 'base64'), name: /\.mp3$/i.test(name) ? name : `${name}.mp3`, until: now + HOLD_MS });
+    res.json({ url: `${api}/public/broadcast/file/${id}` });
+  });
+  app.get(`${api}/public/broadcast/file/:id`, (req: any, res: any) => {
+    const file = held.get(String(req.params.id));
+    if (!file || file.until < Date.now()) return res.status(404).type('text/plain; charset=utf-8').send('파일이 만료되었습니다. 화면에서 다시 다운로드를 눌러 주세요.');
+    res.setHeader('Content-Disposition', `attachment; filename="broadcast.mp3"; filename*=UTF-8''${encodeURIComponent(file.name)}`);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.type('audio/mpeg').send(file.bytes);
+  });
+  return gate;
 }

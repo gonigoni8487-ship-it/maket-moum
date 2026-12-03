@@ -1,0 +1,40 @@
+{
+  "id": "/broadcast/",
+  "name": "행사방송 만들기",
+  "short_name": "행사방송",
+  "description": "행사상품·전단으로 쇼호스트 원고, 성우 음성, 배경음악을 만들어 1~3분 매장 방송 파일로 내려받습니다.",
+  "start_url": "/broadcast/",
+  "scope": "/broadcast/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f8fafc",
+  "theme_color": "#1d4ed8",
+  "lang": "ko",
+  "dir": "ltr",
+  "icons": [
+    {
+      "src": "/marton/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/marton/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/marton/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/marton/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}
