@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ArrowLeft, Camera, Crop, Download, ImagePlus, Loader2, RotateCw, Share2, Sparkles, UserRound } from 'lucide-react';
 import { api } from '../api';
+import { deviceId } from '../device';
 import { toJpeg } from '../camera';
 import { cx } from '../ui';
 import {
@@ -164,15 +165,6 @@ function Chip({ active, onClick, children }: { active: boolean; onClick: () => v
       {children}
     </button>
   );
-}
-
-/** 이 휴대폰의 고유 번호 (공개 주소의 하루 횟수를 와이파이가 아니라 휴대폰마다 세기 위해) */
-function deviceId() {
-  try {
-    let id = localStorage.getItem('marton-profile-device');
-    if (!id || !/^[a-z0-9]{16,40}$/.test(id)) { id = crypto.randomUUID().replace(/-/g, ''); localStorage.setItem('marton-profile-device', id); }
-    return id;
-  } catch { return undefined; }
 }
 
 export default function ProfilePhoto({ aiEnabled, standalone, onClose, onError }: { aiEnabled: boolean; standalone?: boolean; onClose: () => void; onError: (m: string) => void }) {

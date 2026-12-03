@@ -8,6 +8,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { motion, AnimatePresence } from 'motion/react';
 import MartOnApp from './marton/MartOnApp';
 import ProfileApp, { isProfilePath } from './marton/ProfileApp';
+import BroadcastApp, { isBroadcastPath } from './marton/BroadcastApp';
 
 const queryClient = new QueryClient();
 
@@ -15,6 +16,7 @@ const queryClient = new QueryClient();
 function MartOnSwitch({ children }: { children: React.ReactNode }) {
   const { pathname } = useLocation();
   if (isProfilePath(pathname)) return <ProfileApp />;
+  if (isBroadcastPath(pathname)) return <BroadcastApp />;
   return pathname === '/marton' || pathname.startsWith('/marton/') ? <MartOnApp /> : <>{children}</>;
 }
 

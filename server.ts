@@ -255,12 +255,17 @@ async function startServer() {
     }));
     const indexHtml = fs.readFileSync(path.join(distPath, 'index.html'), 'utf8');
     const marton = martonHtml(indexHtml);
-    const martonProfile = martonHtml(indexHtml, true);
+    const martonProfile = martonHtml(indexHtml, 'profile');
+    const martonBroadcast = martonHtml(indexHtml, 'broadcast');
     app.get('*', (req, res) => {
       if ((req.path === '/marton' || req.path === '/marton/') && req.query.app === 'profile') return res.redirect(302, '/profile/');
       if (req.path === '/profile' || req.path.startsWith('/profile/')) {
         res.setHeader('Cache-Control', 'no-cache');
         return res.type('html').send(martonProfile);
+      }
+      if (req.path === '/broadcast' || req.path.startsWith('/broadcast/')) {
+        res.setHeader('Cache-Control', 'no-cache');
+        return res.type('html').send(martonBroadcast);
       }
       if (req.path === '/marton' || req.path.startsWith('/marton/')) {
         res.setHeader('Cache-Control', 'no-cache');

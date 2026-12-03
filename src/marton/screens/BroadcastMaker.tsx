@@ -10,6 +10,7 @@ import {
 import { bufferToPcm, decodeMusic, decodeMusicFile, joinBuffers, mixBroadcast, musicBlob, pcmBlobToBuffer, pcmToBuffer, toMp3, toWav } from '../broadcast-audio';
 import { deleteBroadcast, downloadBlob, listBroadcasts, safeFileName, saveBroadcast, type SavedBroadcast } from '../broadcast-library';
 import { api } from '../api';
+import { deviceId } from '../device';
 import BroadcastNote, { useBroadcastNote } from './BroadcastNote';
 import { Chip, cx, inputCls, won } from '../ui';
 
@@ -31,9 +32,27 @@ const REWRITE_EXAMPLES = ['가격 넣어 줘', '더 짧게', '더 신나게', '�
 const mb = (b: Blob) => `${(b.size / 1048576).toFixed(1)}MB`;
 
 /** 행사 매장 방송 만들기: 행사상품 → 쇼호스트 원고 → 음성 + 배경음악 → 1~3분 방송 파일 (MP3·WAV) */
-export default function BroadcastMaker({ items: source, aiEnabled, startInLibrary, onClose, onError }: {
-  items: FlyerItem[]; aiEnabled: boolean; startInLibrary?: boolean; onClose: () => void; onError: (m: string) => void;
+export default function BroadcastMaker({ items: source, aiEnabled, startInLibrary, standalone, onClose, onError }: {
+  items: FlyerItem[]; aiEnabled: boolean; startInLibrary?: boolean;
+  /** 로그인 없이 쓰는 공개 주소(/broadcast/): 공개 API를 쓰고 첫 화면의 뒤로 버튼을 숨긴다 */
+  standalone?: boolean;
+  onClose: () => void; onError: (m: string) => void;
 }) {
+  // 카카오톡·네이버·인스타그램 등 앱 안 브라우저는 화면에서 만든 파일을 저장하지 못한다 → MP3는 서버에 잠깐 맡겨 진짜 파일 주소로 받는다
+  const inApp = /KAKAOTALK|NAVER\(inapp|Instagram|FBAN|FBAV|Line\/|DaumApps|everytimeApp|BAND\//i.test(navigator.userAgent);
+  const save = async (blob: Blob, name: string) => {
+    if (!inApp || !/\.mp3$/i.test(name)) return downloadBlob(blob, name);
+    try {
+      const audio = await new Promise<string>((resolve, reject) => { const r = new FileReader(); r.onload = () => resolve(String(r.result).replace(/^data:[^;]*;/, 'data:audio/mpeg;')); r.onerror = reject; r.readAsDataURL(blob); });
+      const r = await api<{ url: string }>('/public/broadcast/hold', { audio, name });
+      window.location.href = r.url;
+    } catch (e) {
+      onError(`${(e as Error).message} 오른쪽 위 메뉴에서 '다른 브라우저로 열기'를 한 뒤 다시 받아 주세요.`);
+    }
+  };
+  // 공개 주소는 로그인 없이 쓰는 API로 (서버가 휴대폰·하루 사용량을 제한하므로 기기 번호를 함께 보낸다)
+  const call = <T,>(name: 'script' | 'rewrite' | 'speech' | 'music' | 'vision', body: Record<string, unknown>) =>
+    standalone ? api<T>(`/public/broadcast/${name}`, { ...body, device: deviceId() }) : api<T>(name === 'vision' ? '/ai/vision' : `/ai/broadcast/${name}`, body);
   const [items, setItems] = useState<Item[]>(() => source.map((it, i) => ({ ...it, key: `${i}-${it.name}`, include: i < 12 })));
   const [reading, setReading] = useState(0);
   const [draft, setDraft] = useState('');
@@ -111,7 +130,7 @@ export default function BroadcastMaker({ items: source, aiEnabled, startInLibrar
     const found: FlyerItem[] = [];
     for (const f of files) {
       try {
-        const r = await api<VisionFlyerResult>('/ai/vision', { mode: 'flyer', image: await flyerFileToDataUrl(f, FLYER_MAX_SIDE), note: note.trim() || undefined });
+        const r = await call<VisionFlyerResult>('vision', { mode: 'flyer', image: await flyerFileToDataUrl(f, FLYER_MAX_SIDE), note: note.trim() || undefined });
         if (!r.items.length) onError(note.trim() ? `${f.name}에서 지시사항에 맞는 행사상품을 찾지 못했습니다.` : '전단에서 행사상품을 찾지 못했습니다. 더 가까이, 밝은 곳에서 찍은 사진으로 다시 해 주세요.');
         found.push(...r.items);
       } catch (e) {
@@ -146,7 +165,7 @@ export default function BroadcastMaker({ items: source, aiEnabled, startInLibrar
       const same = (a: FlyerItem, b: FlyerItem) => a.name.replace(/\s+/g, '') === b.name.replace(/\s+/g, '') && (a.spec ?? '') === (b.spec ?? '');
       const use = [...chosen, ...fresh.filter(f => !chosen.some(c => same(c, f)))];
       if (!use.length) return onError('방송할 행사상품이 없습니다. 지시사항을 확인하거나 다른 전단을 올려 주세요.');
-      const s = await api<BroadcastScript>('/ai/broadcast/script', {
+      const s = await call<BroadcastScript>('script', {
         items: use.map(({ name, code, spec, price, originalPrice, condition, period }) => ({ name, code, spec, price, originalPrice, condition, period })),
         seconds, theme, hosts, pace, voiceStyle, note: note.trim() || undefined,
         keep: keepEdits ? editedLines() : undefined,
@@ -186,7 +205,7 @@ export default function BroadcastMaker({ items: source, aiEnabled, startInLibrar
     const text = (seg?: BroadcastSegment) => seg?.lines.map(l => l.text).join(' ') ?? '';
     setRewriting({ ...rewriting, busy: true });
     try {
-      const fresh = await api<BroadcastSegment>('/ai/broadcast/rewrite', {
+      const fresh = await call<BroadcastSegment>('rewrite', {
         lines: script.segments[si].lines, instruction: instruction.trim() || undefined, hosts: script.hosts,
         before: text(script.segments[si - 1]), after: text(script.segments[si + 1]),
         items: chosen.map(({ name, code, spec, price, originalPrice, condition, period }) => ({ name, code, spec, price, originalPrice, condition, period })),
@@ -247,7 +266,7 @@ export default function BroadcastMaker({ items: source, aiEnabled, startInLibrar
     const musicJob: Promise<AudioBuffer | null> = !withMusic ? Promise.resolve(null)
       : useFile ? Promise.resolve(musicFile!.buf)
       : musicCache.current.has(musicKey) ? Promise.resolve(musicCache.current.get(musicKey)!.buf)
-      : api<BroadcastMusic>('/ai/broadcast/music', { music: script.music, seconds })
+      : call<BroadcastMusic>('music', { music: script.music, seconds })
         .then(async m => ({ buf: await decodeMusic(m.audio), blob: musicBlob(m.audio) }))
         .then(x => { musicCache.current.set(musicKey, x); return x.buf; });
     musicJob.then(m => setProgress(p => ({ ...p, music: m ? 'done' : 'off' })), () => setProgress(p => ({ ...p, music: 'failed' })));
@@ -260,7 +279,7 @@ export default function BroadcastMaker({ items: source, aiEnabled, startInLibrar
           const { si, ci, lines, key } = jobs[next++];
           let buf = speechCache.current.get(key);
           if (!buf) {
-            const r = await api<BroadcastSpeech>('/ai/broadcast/speech', { lines, hosts: script.hosts, tone: script.tone, pace: script.pace, voiceStyle: script.voiceStyle });
+            const r = await call<BroadcastSpeech>('speech', { lines, hosts: script.hosts, tone: script.tone, pace: script.pace, voiceStyle: script.voiceStyle });
             buf = pcmToBuffer(r.audio, r.sampleRate);
             speechCache.current.set(key, buf);
           }
@@ -293,7 +312,7 @@ export default function BroadcastMaker({ items: source, aiEnabled, startInLibrar
     const file = new File([blob], name, { type: blob.type });
     try {
       if (navigator.canShare?.({ files: [file] })) await navigator.share({ files: [file], title: name });
-      else downloadBlob(blob, name);
+      else await save(blob, name);
     } catch { /* 공유 취소 */ }
   };
 
@@ -306,7 +325,7 @@ export default function BroadcastMaker({ items: source, aiEnabled, startInLibrar
   return (
     <div className="fixed inset-0 z-40 overflow-y-auto bg-slate-50" role="dialog" aria-modal="true" aria-label="행사 매장 방송 만들기">
       <div className="sticky top-0 z-10 flex items-center gap-2 border-b border-slate-200 bg-white px-3 pb-2.5 pt-[calc(0.625rem+env(safe-area-inset-top))]">
-        <button type="button" onClick={back} disabled={step === 'making'} aria-label="뒤로" className="rounded-lg p-2 text-slate-600 active:bg-slate-100 disabled:opacity-40"><ArrowLeft className="size-5" /></button>
+        {!(standalone && step === 'setup') && <button type="button" onClick={back} disabled={step === 'making'} aria-label="뒤로" className="rounded-lg p-2 text-slate-600 active:bg-slate-100 disabled:opacity-40"><ArrowLeft className="size-5" /></button>}
         <Megaphone className="size-5 shrink-0 text-pink-600" />
         <h1 className="min-w-0 flex-1 truncate text-[16px] font-bold text-slate-900">{step === 'library' ? '방송 보관함' : '행사 매장 방송 만들기'}</h1>
         {step !== 'library' && step !== 'making' && (
@@ -579,7 +598,7 @@ export default function BroadcastMaker({ items: source, aiEnabled, startInLibrar
             </div>
             <audio src={result.url} controls loop className="w-full" />
             {result.musicFailed && <p className="rounded-xl bg-amber-50 px-3 py-2 text-xs text-amber-800">배경음악을 만들지 못해 음성만 담았습니다. 잠시 후 아래 "음악 새로 만들기"를 눌러 주세요 (음성은 다시 만들지 않습니다).</p>}
-            <button type="button" onClick={() => downloadBlob(result.mp3, safeFileName(script.title, 'mp3'))} className="flex w-full items-center justify-center gap-2 rounded-xl bg-pink-600 py-3.5 text-[15px] font-bold text-white active:bg-pink-700">
+            <button type="button" onClick={() => void save(result.mp3, safeFileName(script.title, 'mp3'))} className="flex w-full items-center justify-center gap-2 rounded-xl bg-pink-600 py-3.5 text-[15px] font-bold text-white active:bg-pink-700">
               <Download className="size-5" />MP3 다운로드 ({mb(result.mp3)})
             </button>
             <div className="grid grid-cols-2 gap-2">
@@ -597,14 +616,14 @@ export default function BroadcastMaker({ items: source, aiEnabled, startInLibrar
           </div>
         </>}
 
-        {step === 'library' && <Library items={library} onChange={() => void listBroadcasts().then(setLibrary)} onShare={share} onEdit={openSaved} />}
+        {step === 'library' && <Library onSave={save} items={library} onChange={() => void listBroadcasts().then(setLibrary)} onShare={share} onEdit={openSaved} />}
       </div>
     </div>
   );
 }
 
 /** 이 기기에 저장된 방송: 다시 듣기·MP3 다운로드·공유·삭제 */
-function Library({ items, onChange, onShare, onEdit }: { items: SavedBroadcast[]; onChange: () => void; onShare: (b: Blob, name: string) => Promise<void>; onEdit: (b: SavedBroadcast) => void }) {
+function Library({ items, onChange, onShare, onSave, onEdit }: { items: SavedBroadcast[]; onChange: () => void; onShare: (b: Blob, name: string) => Promise<void>; onSave: (b: Blob, name: string) => Promise<void>; onEdit: (b: SavedBroadcast) => void }) {
   const [open, setOpen] = useState<{ id: string; url: string } | null>(null);
   useEffect(() => () => { if (open) URL.revokeObjectURL(open.url); }, [open]);
   if (!items.length) return <p className="rounded-2xl border border-dashed border-slate-300 py-10 text-center text-sm text-slate-500">아직 만든 방송이 없습니다.<br />행사 전단을 올린 뒤 "매장 방송 만들기"를 눌러 보세요.</p>;
@@ -620,7 +639,7 @@ function Library({ items, onChange, onShare, onEdit }: { items: SavedBroadcast[]
           {open?.id === b.id && <audio src={open.url} controls autoPlay loop className="w-full" />}
           {b.script && <button type="button" onClick={() => onEdit(b)} className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-slate-100 py-2.5 text-sm font-bold text-slate-700"><Pencil className="size-4" />원고 열어 고치기</button>}
           <div className="grid grid-cols-[1fr_1fr_auto] gap-2">
-            <button type="button" onClick={() => downloadBlob(b.mp3, safeFileName(b.title, 'mp3'))} className="flex items-center justify-center gap-1.5 rounded-xl bg-pink-600 py-2.5 text-sm font-bold text-white"><Download className="size-4" />MP3 다운로드</button>
+            <button type="button" onClick={() => void onSave(b.mp3, safeFileName(b.title, 'mp3'))} className="flex items-center justify-center gap-1.5 rounded-xl bg-pink-600 py-2.5 text-sm font-bold text-white"><Download className="size-4" />MP3 다운로드</button>
             <button type="button" onClick={() => void onShare(b.mp3, safeFileName(b.title, 'mp3'))} className="flex items-center justify-center gap-1.5 rounded-xl border-2 border-pink-200 py-2.5 text-sm font-bold text-pink-700"><Share2 className="size-4" />공유</button>
             <button type="button" aria-label="삭제" onClick={() => { if (confirm(`"${b.title}" 방송을 지울까요?`)) void deleteBroadcast(b.id).then(onChange); }} className="rounded-xl px-3 text-slate-400 active:bg-slate-100"><Trash2 className="size-4" /></button>
           </div>

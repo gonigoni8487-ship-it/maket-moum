@@ -6,7 +6,7 @@ import { DurableObject } from 'cloudflare:workers';
 import { GoogleGenAI } from '@google/genai';
 import { registerMartOn, initStore } from '../server/marton';
 import { setPlatform } from '../server/platform';
-import { martonHtml, isMartonPage, isProfilePage, assetLinks, SECURITY_HEADERS } from '../server/web';
+import { martonHtml, isMartonPage, pageKind, assetLinks, SECURITY_HEADERS } from '../server/web';
 import { setStoreUtcOffset } from '../src/marton/shared';
 import { Router } from './router';
 import { workerPlatform, runDueJobs } from './platform-worker';
@@ -79,9 +79,10 @@ async function handle(request: Request, env: Env): Promise<Response> {
     return Response.redirect(new URL('/profile/', url).toString(), 302);
   }
 
-  if (isMartonPage(url.pathname) || isProfilePage(url.pathname)) {
+  const kind = pageKind(url.pathname);
+  if (kind) {
     const index = await env.ASSETS.fetch(new URL('/', url));
-    return new Response(martonHtml(await index.text(), isProfilePage(url.pathname)), {
+    return new Response(martonHtml(await index.text(), kind), {
       headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' },
     });
   }
