@@ -25,6 +25,37 @@ export interface RouteApp {
 }
 
 export const AI_MODEL = 'gemini-3.5-flash';
+/** 기본 모델이 막히면(한도·과부하·모델 없음) 같은 요청을 다음 모델로. MARTON_TEXT_MODEL로 맨 앞 모델을 바꿀 수 있다 */
+const TEXT_MODELS = [AI_MODEL, 'gemini-flash-latest', 'gemini-3-flash-preview', 'gemini-2.5-flash'];
+
+/** Gemini 오류를 사람이 고칠 수 있는 종류로 나눈다 */
+export function aiFailure(e: unknown): 'quota' | 'safety' | 'access' | 'other' {
+  const m = String((e as Error)?.message ?? e);
+  if (/429|RESOURCE_EXHAUSTED|quota|rate limit|billing|credit|exceeded|402/i.test(m)) return 'quota';
+  if (/SAFETY|blocked|PROHIBITED/i.test(m)) return 'safety';
+  if (/API key|PERMISSION_DENIED|403|401|UNAUTHENTICATED/i.test(m)) return 'access';
+  return 'other';
+}
+
+/** 글·사진 읽기에 쓰는 기본 모델(AI_MODEL) 호출이 실패하면 다른 모델로 한 번씩 더 시도하게 감싼다 */
+function withTextFallback(genAI: GoogleGenAI) {
+  const models = genAI.models;
+  const generate = models.generateContent.bind(models);
+  models.generateContent = async params => {
+    if (params.model !== AI_MODEL) return generate(params);
+    const list = [...new Set([platform().env('MARTON_TEXT_MODEL'), ...TEXT_MODELS].filter((m): m is string => Boolean(m)))];
+    let last: unknown;
+    for (const model of list) {
+      try { return await generate({ ...params, model }); } catch (e) {
+        last = e;
+        // 키 문제·안전 차단은 다른 모델도 마찬가지라 바로 멈춘다
+        if (['access', 'safety'].includes(aiFailure(e))) break;
+        console.warn(`MartON: ${model} 실패, 다음 모델 시도 —`, String((e as Error)?.message ?? e).slice(0, 300));
+      }
+    }
+    throw last;
+  };
+}
 const PHOTO_ID = /^[a-f0-9-]{36}\.(jpg|png|webp)$/;
 const MAX_PHOTO_BYTES = 1.8 * 1024 * 1024; // Durable Object 저장 한도(행당 2MB) 안쪽
 
@@ -369,6 +400,7 @@ function cleanFlyerItem(it: any, fallbackPeriod?: string): FlyerItem | null {
 export function registerMartOn(app: RouteApp, genAI: GoogleGenAI) {
   const aiEnabled = Boolean(platform().env('GEMINI_API_KEY'));
   const api = '/api/marton';
+  withTextFallback(genAI);
 
   // 로그인 실패 제한: IP별 10분에 20회 — 관리자 PIN·매장 코드 대입 방지, 매장 Wi-Fi는 IP를 공유하므로 여유 있게
   const failures = new Map<string, number[]>();
@@ -781,6 +813,7 @@ JSON으로만: {"toDept":부서|null,"category":유형|null,"location":"매장 �
         '- period: 그 상품에만 따로 적힌 기간(예: "※기간: 10/9(금)~10/11(일)")이 있으면 "10/9~10/11"처럼. 없으면 null',
         '전단 위쪽이나 아래쪽의 "전단적용기간"은 period 최상위에 "10/8~10/14"처럼 넣으세요. 하단 작은 글씨 안내문, 카드사 로고, 브랜드 로고만 있는 영역은 상품이 아닙니다.',
         '- commonPromo: 한 면(또는 한 구역) 전체 상품에 함께 걸린 행사가 제목·띠·배너로 적혀 있으면(예: "대한민국 수산대전 20% 할인", "행사카드 결제 시 전 품목 30% 할인", "농할 20%") 짧게 적고, 각 상품 condition에도 함께 넣으세요. 없으면 null. 카드사 로고만 있고 글이 없으면 넣지 마세요.',
+        '전단이 아니라 행사 안내문·방송 원고처럼 글로 쓴 화면(문자·메모·캡처)이어도 같은 방법으로, 글에 나온 상품마다 이름·규격·최종가·원래 가격·혜택을 한 줄씩 뽑으세요. 예: "\'뚱띠 방어회(250g 내외)\'는 엘포인트 20% 할인과 행사카드 30% 추가 할인을 더해 비회원가 51,700원에서 28,952원" → name "뚱띠 방어회", spec "250g 내외", price 28952, originalPrice 51700, condition "L.POINT 20% 할인 + 행사카드 30% 할인". 증정·사은품도 condition에 넣으세요.',
         '읽을 수 없거나 확실하지 않은 값은 지어내지 말고 null.',
         'JSON: {"period":"전단 공통 행사기간 또는 null","commonPromo":"전체 공통 행사 또는 null","items":[{"name":"","code":null,"spec":null,"price":0,"originalPrice":null,"condition":null,"period":null}]}',
       ].join('\n'),
@@ -826,7 +859,12 @@ JSON으로만: {"toDept":부서|null,"category":유형|null,"location":"매장 �
       res.json({ mode, barcode, guessName: raw.name || undefined, matched, message: matched ? describe(matched) : '상품을 식별하지 못했습니다.' } satisfies VisionResult);
     } catch (error) {
       console.error('MartON vision error:', error);
-      res.status(500).json({ error: '사진 분석에 실패했습니다. 다시 촬영해 주세요.' });
+      const kind = aiFailure(error);
+      const message = kind === 'quota' ? 'AI 사용 한도(Gemini 결제 크레딧)가 부족해 사진을 읽지 못했습니다. 관리자에게 Google AI Studio 결제를 확인해 달라고 해 주세요.'
+        : kind === 'access' ? 'AI 키(GEMINI_API_KEY)에 문제가 있어 사진을 읽지 못했습니다. 관리자에게 문의해 주세요.'
+        : kind === 'safety' ? 'AI가 이 사진을 읽지 않았습니다. 다른 사진으로 시도해 주세요.'
+        : 'AI가 사진을 읽지 못했습니다. 잠시 후 다시 시도하거나, 상품을 한 줄씩 직접 입력해 주세요.';
+      res.status(502).json({ error: message, reason: kind });
     }
   };
   app.post(`${api}/ai/vision`, auth, vision);
